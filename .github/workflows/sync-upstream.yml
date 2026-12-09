@@ -45,14 +45,66 @@ jobs:
       - name: Sync upstream changes
         id: sync
         if: steps.breaking_guard.outputs.blocked != 'true'
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
-        with:
-          upstream_sync_repo: MarSeventh/CloudFlare-ImgBed
-          upstream_sync_branch: main
-          target_sync_branch: main
-          target_repo_token: ${{ secrets.GITHUB_TOKEN }}
-          test_mode: false
-          git_push_args: '-- . :!.github/workflows'
+        run: |
+          set -e
+          
+          # Configure git
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          
+          # Add and fetch upstream
+          git remote add upstream https://github.com/MarSeventh/CloudFlare-ImgBed.git 2>/dev/null || true
+          git fetch upstream main
+          
+          # Check if there are new commits
+          UPSTREAM_SHA=$(git rev-parse upstream/main)
+          LOCAL_SHA=$(git rev-parse HEAD)
+          
+          if [ "$UPSTREAM_SHA" = "$LOCAL_SHA" ]; then
+            echo "Already up to date with upstream"
+            exit 0
+          fi
+          
+          # Check if upstream is an ancestor (we're ahead)
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Local branch is ahead of upstream, no sync needed"
+            exit 0
+          fi
+          
+          # Merge upstream without committing
+          if ! git merge --no-commit --no-ff upstream/main; then
+            # Check for conflicts outside .github/workflows
+            CONFLICTS=$(git diff --name-only --diff-filter=U | grep -v '^.github/workflows/' || true)
+            if [ -n "$CONFLICTS" ]; then
+              echo "::error::Merge conflicts outside .github/workflows:"
+              echo "$CONFLICTS"
+              git merge --abort
+              exit 1
+            fi
+            # Only workflow conflicts - restore them and continue
+            git rm -r --cached -q .github/workflows 2>/dev/null || true
+            git clean -fdq .github/workflows
+            git checkout HEAD -- .github/workflows
+          else
+            # No conflicts, but still restore workflows to exclude them
+            git rm -r --cached -q .github/workflows 2>/dev/null || true
+            git clean -fdq .github/workflows
+            git checkout HEAD -- .github/workflows
+          fi
+          
+          # Check if there are changes to commit after excluding workflows
+          if git diff --cached --quiet; then
+            echo "No changes to sync after excluding .github/workflows"
+            git reset --hard HEAD
+            exit 0
+          fi
+          
+          # Commit and push
+          SHORT_SHA=$(echo "$UPSTREAM_SHA" | cut -c1-7)
+          git commit -m "chore: sync upstream $SHORT_SHA"
+          git push origin main
+          
+          echo "Successfully synced upstream changes (excluding .github/workflows)"
 
       - name: Complete breaking update notices
         if: steps.sync.outcome == 'success'
